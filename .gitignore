@@ -1,0 +1,44 @@
+# Downloaded model weights (keep small JSON/tokenizer configuration files).
+*.bin
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.part
+
+# Generated Python, extension and packaging output.
+__pycache__/
+*.py[cod]
+*.so
+*.o
+*.a
+*.egg
+*.egg-info/
+build/
+dist/
+.cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Local runtime output and working material.
+*.log
+/backups/
+/recovery/
+/analysis/
+/memory_bank_eval/
+/eval_results/
+/dataset/
+/env/
+/workdir/
+/history_frame_debug.txt
+/memory_match_debug.txt
+/review/
+/rebuttal/
+/NIPSdata/
+/airsim_plugin/settings/
+/airsim_plugin/vulkan_adapter_cache/
+
+# Training metadata above the release file-size limit.
+/datajson/data/traj_train/train_balance.json
