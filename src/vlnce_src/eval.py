@@ -188,12 +188,16 @@ def eval(model_wrapper: BaseModelWrapper, assist: Assist, eval_env: AirVLNENV, e
             if not _sep_drawn:
                 _draw_separator_when_all_connected(eval_save_dir, args.total_tasks, args.total_tasks)
                 _sep_drawn = True
+            # Resetting the environment logs the initial position, so mark each trajectory first.
+            for number, item in enumerate(env_batchs, start=int(pbar.n) + 1):
+                logger.info(
+                    '========== Trajectory start %d/%d | Map: %s | trajectory_ID: %s ==========',
+                    number, end_iter, item['map_name'], item['seq_name'],
+                    extra={'file_only': True},
+                )
             batch_state = EvalBatchState(batch_size=eval_env.batch_size, env_batchs=env_batchs, env=eval_env, assist=assist)
 
             pbar.update(n=eval_env.batch_size)
-            logger.info('Starting batch | Trajectories: %s | Maps: %s',
-                        [os.path.basename(item['trajectory_dir']) for item in env_batchs],
-                        [item['map_name'] for item in env_batchs], extra={'file_only': True})
 
             inputs, rot_to_targets = model_wrapper.prepare_inputs(batch_state.episodes, batch_state.target_positions)
 

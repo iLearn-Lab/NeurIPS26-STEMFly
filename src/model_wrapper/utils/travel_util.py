@@ -242,19 +242,6 @@ def transform_point(point, rotation_matrix):
     return np.dot(point, rotation_matrix)
 
 
-def _append_history_debug_log(selected_step_indices: Sequence[int], image_tensor: torch.Tensor, episode_len: int):
-    try:
-        debug_log_file = os.path.join(str(Path(__file__).resolve().parents[3]), 'history_frame_debug.txt')
-        with open(debug_log_file, 'a', encoding='utf-8') as fout:
-            fout.write(
-                f"episode_len={int(episode_len)} "
-                f"selected_steps={list(selected_step_indices)} "
-                f"image_frames={int(image_tensor.shape[0])}\n"
-            )
-    except Exception:
-        pass
-
-
 def _extract_block_vectors_from_image(image: np.ndarray, block_grid: int) -> List[np.ndarray]:
     image_arr = np.asarray(image, dtype=np.float32)
     if image_arr.ndim == 3:
@@ -380,7 +367,6 @@ def prepare_data_to_inputs(
         images.extend(sources[step_index]['rgb'])
     images = np.stack(images, axis=0)
     image = processor.preprocess(images, return_tensors='pt')['pixel_values']
-    _append_history_debug_log(selected_step_indices, image, len(sources))
     
     conversation_for_human = '<image>\n' + sources[-1]['instruction']
     
