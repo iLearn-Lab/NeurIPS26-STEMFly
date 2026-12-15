@@ -1,17 +1,28 @@
+import os
+
 import numpy as np
 import torch
+
 from src.model_wrapper.base_model import BaseModelWrapper
+from src.model_wrapper.utils.tdfs import FifoHistory, IncrementalHistory
 from src.model_wrapper.utils.travel_util import *
 from src.vlnce_src.dino_monitor_online import DinoMonitor
 
 class TravelModelWrapper(BaseModelWrapper):
     def __init__(self, model_args, data_args, step_cb=None):
         _cb = step_cb if step_cb is not None else (lambda *_: None)
+        mode = os.getenv("STEMFLY_TDFS", "incremental")
+        selectors = {"incremental": IncrementalHistory, "fifo": FifoHistory, "legacy": None}
+        if mode not in selectors:
+            raise ValueError(f"Unknown STEMFLY_TDFS mode: {mode}. Expected incremental, legacy or fifo.")
+        self._selector_type = selectors[mode]
+        self._history_slots = []
         self.tokenizer, self.model, self.image_processor = load_model(model_args)
         _cb("model (LLM + LoRA) loaded done")
         self.history_image_steps = max(1, int(getattr(model_args, 'history_image_steps', 1)))
         self.history_block_grid = max(1, int(getattr(model_args, 'history_block_grid', 4)))
         self.history_similarity_threshold = float(getattr(model_args, 'history_similarity_threshold', 0.80))
+        _cb(f"[TDFS] mode={mode} steps={self.history_image_steps} threshold={self.history_similarity_threshold}")
         if hasattr(self.model, 'config'):
             self.model.config.input_image_num = self.history_image_steps * 5
             self.model.config.current_step_image_num = 5
@@ -28,6 +39,12 @@ class TravelModelWrapper(BaseModelWrapper):
         inputs = []
         rot_to_targets = []
         
+        if self._selector_type is not None:
+            del self._history_slots[len(episodes):]
+            while len(self._history_slots) < len(episodes):
+                self._history_slots.append(self._selector_type(
+                    self.history_image_steps, self.history_block_grid, self.history_similarity_threshold
+                ))
         for i in range(len(episodes)):
             input_item, rot_to_target = prepare_data_to_inputs(
                 episodes=episodes[i],
@@ -39,6 +56,7 @@ class TravelModelWrapper(BaseModelWrapper):
                 history_image_steps=self.history_image_steps,
                 history_block_grid=self.history_block_grid,
                 history_similarity_threshold=self.history_similarity_threshold,
+                history_selector=self._history_slots[i] if self._history_slots else None,
             )
             inputs.append(input_item)
             rot_to_targets.append(rot_to_target)
@@ -97,6 +115,3 @@ class TravelModelWrapper(BaseModelWrapper):
             )
             prediction_dones.append(prediction_done)
         return prediction_dones
-        
-
-    

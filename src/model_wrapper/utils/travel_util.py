@@ -8,6 +8,9 @@ from typing import List, Dict, Optional, Sequence
 import transformers
 from scipy.spatial.transform import Rotation as R
 import torch
+from src.model_wrapper.utils.tdfs import (
+    _extract_block_vectors_from_image, _step_min_block_cosine_similarity,
+)
 import numpy as np
 import math
 
@@ -26,7 +29,7 @@ from llamavid import conversation as conversation_lib
 def load_model(args):
     model_path = os.path.expanduser(args.model_path)
     model_name = get_model_name_from_path(model_path)
-    tokenizer, model, image_processor, _ = load_pretrained_model(model_path, args.model_base, model_name)
+    tokenizer, model, image_processor, _ = load_pretrained_model(model_path, args.model_base, model_name, device="cuda" if torch.cuda.is_available() else "cpu")
     
     smarter_tokenizer_and_embedding_resize(special_tokens_list=['<wp>', '<his>'], tokenizer=tokenizer, model=model)
     model.get_special_token_id({'<wp>': tokenizer.encode('<wp>')[1], '<his>': tokenizer.encode('<his>')[1],
@@ -44,7 +47,7 @@ def load_model(args):
 
 def load_traj_model(model_args):
     vision_config = generate_vision_tower_config(model_args.vision_tower, model_args.image_processor)
-    config = transformers.AutoConfig.from_pretrained(vision_config, trust_remote_code=True)
+    config = transformers.CLIPConfig(**vision_config)
     traj_model = VisionTrajectoryGenerator(config)
     traj_weights = torch.load(os.path.join(model_args.traj_model_path, 'model_5.pth'), map_location='cpu')
     traj_weights = {k: v.to(torch.bfloat16) for k, v in traj_weights.items()}
@@ -75,10 +78,7 @@ def generate_vision_tower_config(vision_tower, image_processor):
     }
     default_vision_config['image_processor'] = image_processor
     default_vision_config['mm_vision_tower'] = vision_tower
-    cf_path = os.path.join(os.path.split(vision_tower)[0], 'config.json')
-    with open(cf_path, 'w') as f:
-        json.dump(default_vision_config, f, indent=2)
-    return cf_path
+    return default_vision_config
 
 
 def prepare_data_to_traj_model(episodes, waypoints, image_processor, rot_to_targets=None):
@@ -242,52 +242,19 @@ def transform_point(point, rotation_matrix):
     return np.dot(point, rotation_matrix)
 
 
-def _extract_block_vectors_from_image(image: np.ndarray, block_grid: int) -> List[np.ndarray]:
-    image_arr = np.asarray(image, dtype=np.float32)
-    if image_arr.ndim == 3:
-        image_arr = image_arr.mean(axis=2)
-    h, w = image_arr.shape[:2]
-    grid = max(1, int(block_grid))
-    row_edges = np.linspace(0, h, num=grid + 1, dtype=int)
-    col_edges = np.linspace(0, w, num=grid + 1, dtype=int)
-
-    block_vectors = []
-    for row in range(grid):
-        r0, r1 = row_edges[row], row_edges[row + 1]
-        for col in range(grid):
-            c0, c1 = col_edges[col], col_edges[col + 1]
-            block = image_arr[r0:r1, c0:c1]
-            if block.size == 0:
-                block = np.zeros((1, 1), dtype=np.float32)
-            block_vectors.append(block.reshape(-1).astype(np.float32))
-    return block_vectors
-
-
-def _step_min_block_cosine_similarity(step_a: Dict, step_b: Dict, block_grid: int) -> float:
-    rgb_a = step_a.get('rgb', None)
-    rgb_b = step_b.get('rgb', None)
-    if rgb_a is None or rgb_b is None:
-        return 1.0
-
-    min_cosine = 1.0
-    cam_count = min(len(rgb_a), len(rgb_b))
-    if cam_count == 0:
-        return 1.0
-
-    for cam_idx in range(cam_count):
-        blocks_a = _extract_block_vectors_from_image(rgb_a[cam_idx], block_grid)
-        blocks_b = _extract_block_vectors_from_image(rgb_b[cam_idx], block_grid)
-        block_count = min(len(blocks_a), len(blocks_b))
-        for block_idx in range(block_count):
-            vec_a = blocks_a[block_idx]
-            vec_b = blocks_b[block_idx]
-            norm_a = float(np.linalg.norm(vec_a)) + 1e-8
-            norm_b = float(np.linalg.norm(vec_b)) + 1e-8
-            cosine = float(np.dot(vec_a, vec_b) / (norm_a * norm_b))
-            cosine = max(-1.0, min(1.0, cosine))
-            if cosine < min_cosine:
-                min_cosine = cosine
-    return min_cosine
+def _append_history_debug_log(selected_step_indices: Sequence[int], image_tensor: torch.Tensor, episode_len: int):
+    debug_log_file = os.getenv('STEMFLY_HISTORY_LOG')
+    if not debug_log_file:
+        return
+    try:
+        with open(debug_log_file, 'a', encoding='utf-8') as fout:
+            fout.write(
+                f"episode_len={int(episode_len)} "
+                f"selected_steps={list(selected_step_indices)} "
+                f"image_frames={int(image_tensor.shape[0])}\n"
+            )
+    except OSError:
+        pass
 
 
 def _select_history_steps_with_min_block_cosine(
@@ -346,20 +313,22 @@ def prepare_data_to_inputs(
     history_image_steps: int = 1,
     history_block_grid: int = 4,
     history_similarity_threshold: float = 0.80,
+    history_selector=None,
 ):
-
-    ori_sources = None
     input_prompt = data_args.input_prompt
     refine_prompt = data_args.refine_prompt
     sources = episodes
-    ori_sources = copy.deepcopy(sources)
+    ori_sources = sources if history_selector is not None else copy.deepcopy(sources)
     processor = image_processor
-    selected_step_indices = _select_history_steps_with_min_block_cosine(
-        episodes=sources,
-        history_image_steps=history_image_steps,
-        block_grid=history_block_grid,
-        similarity_threshold=history_similarity_threshold,
-    )
+    if history_selector is not None:
+        selected_step_indices = history_selector.select(sources)
+    else:
+        selected_step_indices = _select_history_steps_with_min_block_cosine(
+            episodes=sources,
+            history_image_steps=history_image_steps,
+            block_grid=history_block_grid,
+            similarity_threshold=history_similarity_threshold,
+        )
     if len(selected_step_indices) == 0:
         raise ValueError('No RGB frames available for history image selection.')
     images = []
@@ -367,6 +336,7 @@ def prepare_data_to_inputs(
         images.extend(sources[step_index]['rgb'])
     images = np.stack(images, axis=0)
     image = processor.preprocess(images, return_tensors='pt')['pixel_values']
+    _append_history_debug_log(selected_step_indices, image, len(sources))
     
     conversation_for_human = '<image>\n' + sources[-1]['instruction']
     

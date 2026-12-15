@@ -1,3 +1,4 @@
+import os
 import signal
 from multiprocessing.connection import Connection
 from multiprocessing.context import BaseContext
@@ -114,6 +115,11 @@ class VectorEnvUtil:
         """
         self._is_closed = True
 
+        # Evaluation reads flags only. Keep the original worker path for
+        # teacher actions, which update the trajectory state during training.
+        self._local_eval = None
+        if args.run_type == 'eval' and os.getenv('STEMFLY_LOCAL_OBS', '1') == '1':
+            self._local_eval = ENV(load_scenes)
         self.load_scenes = load_scenes
         self._num_envs = int(num_envs)
 
@@ -258,6 +264,8 @@ class VectorEnvUtil:
 
     def set_batch(self, batch):
         self.batch = copy.deepcopy(batch)
+        if self._local_eval is not None:
+            self._local_eval.batch = self.batch
 
         for index in range(self._num_envs):
             self._connection_write_fns[index](
@@ -274,15 +282,23 @@ class VectorEnvUtil:
     def get_obs(self, obs_states) -> Tuple[List[Any], List[Any]]:
         self.obs_states = obs_states
 
-        for index in range(len(obs_states)):
-            _, _, state, _, _ = obs_states[index]
-            self._connection_write_fns[index](
-                (COMMAND_GET_OBS, (index, state))
-            )
+        if self._local_eval is not None:
+            # Avoid pickling SimState (including all prior camera frames)
+            # in both directions. Use the same ENV method as the worker.
+            results = [
+                self._local_eval.get_obs_at(index, entry[2])
+                for index, entry in enumerate(obs_states)
+            ]
+        else:
+            for index in range(len(obs_states)):
+                _, _, state, _, _ = obs_states[index]
+                self._connection_write_fns[index](
+                    (COMMAND_GET_OBS, (index, state))
+                )
 
-        results = [
-            self._connection_read_fns[index]() for index in range(len(obs_states))
-        ]
+            results = [
+                self._connection_read_fns[index]() for index in range(len(obs_states))
+            ]
 
         obs = []
         sim_states = []
@@ -323,4 +339,3 @@ class VectorEnvUtil:
         ]
 
         return results
-
